@@ -1,0 +1,1832 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>HALOS Vault — Forensic Review</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Inter+Tight:wght@400;500;600;700&display=swap" rel="stylesheet" />
+
+<!-- Leaflet for the real street map -->
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<style>
+  :root {
+    --bg: #0a0b0d;
+    --bg-1: #101216;
+    --bg-2: #161a20;
+    --bg-3: #1d222a;
+    --line: #262c35;
+    --line-2: #323a46;
+    --text: #e8ecf2;
+    --text-dim: #97a0ad;
+    --text-mute: #5b6571;
+    --accent: #ff5b1f;
+    --accent-2: #ffb84d;
+    --good: #58e08a;
+    --warn: #ffc857;
+    --danger: #ff4f64;
+    --evidence: #5cc8ff;
+    --gps: #b388ff;
+    --audio: #ffb84d;
+    --motion: #58e08a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter Tight", system-ui, sans-serif;
+    font-feature-settings: "cv11", "ss01", "ss03";
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  #root { height: 100vh; }
+  button { font-family: inherit; color: inherit; background: none; border: none; cursor: pointer; padding: 0; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+
+  /* Leaflet dark-theme tweaks — keep the map consistent with the app */
+  .leaflet-container { background: #0a0b0d; font-family: "Inter Tight", sans-serif; }
+  .leaflet-tile { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.92) saturate(0.6); }
+  .leaflet-control-attribution {
+    background: rgba(10,11,13,0.7) !important;
+    color: #5b6571 !important;
+    font-size: 9px !important;
+    border: 1px solid var(--line);
+  }
+  .leaflet-control-attribution a { color: #97a0ad !important; }
+  .leaflet-control-zoom a {
+    background: var(--bg-2) !important;
+    color: var(--text-dim) !important;
+    border-color: var(--line-2) !important;
+  }
+  .leaflet-control-zoom a:hover { background: var(--bg-3) !important; color: var(--text) !important; }
+
+  /* Officer marker pulse */
+  @keyframes officerPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255, 91, 31, 0.6); }
+    50%      { box-shadow: 0 0 0 12px rgba(255, 91, 31, 0); }
+  }
+  .officer-marker {
+    width: 14px; height: 14px;
+    background: #ff5b1f;
+    border: 2px solid #0a0b0d;
+    border-radius: 50%;
+    animation: officerPulse 2s infinite;
+  }
+  /* Incident marker */
+  .incident-marker {
+    width: 22px; height: 22px;
+    background: rgba(255, 79, 100, 0.9);
+    border: 2px solid #0a0b0d;
+    border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: white; font-size: 11px; font-weight: 700;
+  }
+  /* Hover preview entrance */
+  @keyframes hoverFade {
+    from { opacity: 0; transform: translateX(-50%) translateY(4px); }
+    to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.3.1",
+    "react-dom/client": "https://esm.sh/react-dom@18.3.1/client"
+  }
+}
+</script>
+
+<script type="module">
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { createRoot } from "react-dom/client";
+
+const h = React.createElement;
+
+/* ============================================================
+   MOCK INCIDENT DATA — v1 model preserved
+   ============================================================ */
+
+const DURATION = 47 * 60;
+
+function generateDensity(seed, peaks) {
+  const data = new Array(DURATION).fill(0);
+  for (let i = 0; i < DURATION; i++) {
+    data[i] = 0.05 + Math.abs(Math.sin(i * seed * 0.013) * 0.12);
+  }
+  peaks.forEach(({ t, height, width }) => {
+    for (let i = -width; i <= width; i++) {
+      const idx = t + i;
+      if (idx >= 0 && idx < DURATION) {
+        const dist = Math.abs(i) / width;
+        const bump = height * (1 - dist * dist);
+        data[idx] = Math.max(data[idx], data[idx] * 0.5 + bump);
+      }
+    }
+  });
+  return data;
+}
+
+const motionDensity = generateDensity(1.7, [
+  { t: 4*60+12,  height: 0.7, width: 12 },
+  { t: 11*60+38, height: 0.85, width: 18 },
+  { t: 18*60+5,  height: 0.98, width: 25 },
+  { t: 18*60+47, height: 0.92, width: 20 },
+  { t: 23*60+22, height: 0.6, width: 15 },
+  { t: 31*60+8,  height: 0.55, width: 10 },
+  { t: 39*60+55, height: 0.4, width: 8 },
+]);
+
+const audioDensity = generateDensity(2.3, [
+  { t: 11*60+38, height: 0.95, width: 22 },
+  { t: 18*60+5,  height: 1.0,  width: 28 },
+  { t: 18*60+47, height: 0.88, width: 18 },
+  { t: 23*60+22, height: 0.5,  width: 20 },
+]);
+
+const AI_EVENTS = [
+  { t: 4*60+12,  label: "Subject identified",            icon: "👤", confidence: 0.96, kind: "person" },
+  { t: 11*60+38, label: "Raised voice detected",         icon: "🔊", confidence: 0.89, kind: "audio" },
+  { t: 14*60+22, label: "License plate · 7KFD 421",      icon: "🚗", confidence: 0.94, kind: "lpr" },
+  { t: 18*60+5,  label: "Physical contact — sudden motion", icon: "⚠", confidence: 0.91, kind: "incident" },
+  { t: 18*60+47, label: "2nd subject enters frame",      icon: "👥", confidence: 0.87, kind: "person" },
+  { t: 23*60+22, label: "Verbal de-escalation phrase",   icon: "💬", confidence: 0.78, kind: "speech" },
+  { t: 31*60+8,  label: "Second officer on scene",       icon: "🛡", confidence: 0.93, kind: "person" },
+  { t: 39*60+55, label: "Subject restrained — handoff",  icon: "🤝", confidence: 0.84, kind: "incident" },
+];
+
+const REDACTION_CANDIDATES = [
+  { t: 2*60+15, end: 3*60+5,  label: "Bystander (face)",          kind: "face",  confirmed: false },
+  { t: 9*60+30, end: 10*60+12, label: "Child in stroller",        kind: "face",  confirmed: false },
+  { t: 14*60+22, end: 14*60+38, label: "License plate · 7KFD 421", kind: "plate", confirmed: false },
+  { t: 27*60+8, end: 28*60+0,  label: "Phone screen visible",     kind: "screen", confirmed: false },
+  { t: 35*60+20, end: 36*60+10, label: "Bystander group (3 faces)", kind: "face", confirmed: false },
+];
+
+const CAMERAS = [
+  { id: "cam-a", officer: "Officer Reyes",   badge: "4421", role: "primary",   color: "#ff5b1f" },
+  { id: "cam-b", officer: "Officer Okafor",  badge: "3018", role: "secondary", color: "#5cc8ff" },
+  { id: "cam-c", officer: "Officer Hassan",  badge: "2966", role: "backup",    color: "#b388ff" },
+];
+
+const CHAPTERS = [
+  { t: 0,         title: "Patrol begins",         kind: "routine" },
+  { t: 4*60+12,   title: "Subject approached",    kind: "contact" },
+  { t: 11*60+38,  title: "Verbal escalation",     kind: "escalation" },
+  { t: 18*60+0,   title: "Physical altercation",  kind: "incident" },
+  { t: 23*60+22,  title: "De-escalation",         kind: "resolution" },
+  { t: 31*60+8,   title: "Backup arrives",        kind: "support" },
+  { t: 39*60+55,  title: "Subject handoff",       kind: "resolution" },
+  { t: 44*60+0,   title: "Report & return",       kind: "routine" },
+];
+
+/* ============================================================
+   PATROL ROUTE — real GPS coordinates around Mission & 24th, SF
+   The officer walks a route; we interpolate position over time.
+   Each waypoint is tied to a timestamp so the map syncs with the
+   video.
+   ============================================================ */
+
+const ROUTE = [
+  // [time-seconds, lat, lng, place-note]
+  { t: 0,         lat: 37.7521, lng: -122.4180, note: "Patrol start · 24th St BART" },
+  { t: 2*60,      lat: 37.7525, lng: -122.4170, note: "Walking 24th St" },
+  { t: 4*60+12,   lat: 37.7529, lng: -122.4161, note: "Subject approached" },
+  { t: 8*60,      lat: 37.7534, lng: -122.4155, note: "Mission St" },
+  { t: 11*60+38,  lat: 37.7541, lng: -122.4148, note: "Verbal escalation" },
+  { t: 15*60,     lat: 37.7547, lng: -122.4148, note: "Mission & 23rd" },
+  { t: 18*60+5,   lat: 37.7552, lng: -122.4146, note: "INCIDENT — physical contact" },
+  { t: 23*60+22,  lat: 37.7553, lng: -122.4144, note: "De-escalation" },
+  { t: 28*60,     lat: 37.7556, lng: -122.4142, note: "Holding position" },
+  { t: 31*60+8,   lat: 37.7558, lng: -122.4140, note: "Backup arrives" },
+  { t: 36*60,     lat: 37.7561, lng: -122.4136, note: "Moving to vehicle" },
+  { t: 39*60+55,  lat: 37.7565, lng: -122.4132, note: "Subject handoff" },
+  { t: 44*60,     lat: 37.7568, lng: -122.4128, note: "Return to patrol" },
+  { t: DURATION,  lat: 37.7572, lng: -122.4122, note: "End of recording" },
+];
+
+const INCIDENT_LATLNG = [37.7552, -122.4146]; // peak incident moment
+
+// Interpolate position for a given time
+function positionAt(t) {
+  if (t <= ROUTE[0].t) return ROUTE[0];
+  if (t >= ROUTE[ROUTE.length-1].t) return ROUTE[ROUTE.length-1];
+  for (let i = 0; i < ROUTE.length - 1; i++) {
+    const a = ROUTE[i], b = ROUTE[i+1];
+    if (t >= a.t && t <= b.t) {
+      const f = (t - a.t) / (b.t - a.t);
+      return {
+        t,
+        lat: a.lat + (b.lat - a.lat) * f,
+        lng: a.lng + (b.lng - a.lng) * f,
+        note: a.note,
+      };
+    }
+  }
+  return ROUTE[0];
+}
+
+/* ============================================================
+   UTILITIES
+   ============================================================ */
+
+function fmt(t) {
+  t = Math.max(0, Math.floor(t));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const s = t % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
+  return `${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`;
+}
+
+function fmtTC(t) {
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  const ff = Math.floor((t % 1) * 30);
+  return `${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}:${String(ff).padStart(2,"0")}`;
+}
+
+/* ============================================================
+   APP
+   ============================================================ */
+
+function App() {
+  const [currentTime, setCurrentTime] = useState(18 * 60 + 5); // start at incident peak
+  const [playing, setPlaying] = useState(false);
+  const [playRate, setPlayRate] = useState(1);
+  const [zoom, setZoom] = useState(1);
+  const [activeCam, setActiveCam] = useState("cam-a");
+  const [showPip, setShowPip] = useState(true);
+  const [showLayers, setShowLayers] = useState({ motion: true, audio: true, ai: true, gps: true });
+  const [evidenceMarks, setEvidenceMarks] = useState([
+    { id: 1, t: 18*60+5,  end: 18*60+30, label: "Initial contact",      color: "var(--evidence)" },
+    { id: 2, t: 23*60+18, end: 23*60+50, label: "De-escalation attempt", color: "var(--evidence)" },
+  ]);
+  const [reelClips, setReelClips] = useState([]);
+  const [redactions, setRedactions] = useState(REDACTION_CANDIDATES);
+  const [panel, setPanel] = useState("ai");
+  const [drawer, setDrawer] = useState(true);
+  const [mapExpanded, setMapExpanded] = useState(false);
+
+  // In-player controls auto-hide (YouTube-style)
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const hideTimer = useRef(null);
+
+  // Playback simulation
+  useEffect(() => {
+    if (!playing) return;
+    const id = setInterval(() => {
+      setCurrentTime(t => {
+        const nt = t + (1/15) * playRate;
+        return nt >= DURATION ? DURATION : Math.max(0, nt);
+      });
+    }, 1000 / 15);
+    return () => clearInterval(id);
+  }, [playing, playRate]);
+
+  // Keyboard shortcuts — pro tools muscle memory
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+      if (e.key === " ") { e.preventDefault(); setPlaying(p => !p); }
+      else if (e.key === "j" || e.key === "J") { setPlayRate(r => r > 0 ? -1 : Math.max(-4, r * 2)); setPlaying(true); }
+      else if (e.key === "k" || e.key === "K") { setPlaying(false); }
+      else if (e.key === "l" || e.key === "L") { setPlayRate(r => r < 0 ? 1 : Math.min(4, r * 2)); setPlaying(true); }
+      else if (e.key === "ArrowLeft")  { setCurrentTime(t => Math.max(0, t - (e.shiftKey ? 10 : 1))); }
+      else if (e.key === "ArrowRight") { setCurrentTime(t => Math.min(DURATION, t + (e.shiftKey ? 10 : 1))); }
+      else if (e.key === "m" || e.key === "M") { markEvidence(); }
+      else if (e.key === "1") setActiveCam("cam-a");
+      else if (e.key === "2") setActiveCam("cam-b");
+      else if (e.key === "3") setActiveCam("cam-c");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line
+  }, []);
+
+  // Auto-hide in-player controls (YouTube-style)
+  const showControlsTemporarily = useCallback(() => {
+    setControlsVisible(true);
+    if (hideTimer.current) clearTimeout(hideTimer.current);
+    hideTimer.current = setTimeout(() => {
+      if (playing) setControlsVisible(false);
+    }, 3000);
+  }, [playing]);
+
+  useEffect(() => {
+    if (!playing) setControlsVisible(true);
+    else showControlsTemporarily();
+  }, [playing, showControlsTemporarily]);
+
+  const markEvidence = () => {
+    const id = Date.now();
+    setEvidenceMarks(m => [...m, {
+      id, t: currentTime, end: currentTime + 15,
+      label: "New mark", color: "var(--evidence)"
+    }]);
+  };
+
+  const addToReel = (mark) => {
+    setReelClips(c => [...c, { ...mark, clipId: Date.now() }]);
+    setPanel("reel");
+  };
+
+  const confirmRedaction = (idx) => {
+    setRedactions(r => r.map((x, i) => i === idx ? { ...x, confirmed: !x.confirmed } : x));
+  };
+
+  return h("div", { style: styles.shell },
+    h(TopBar, { currentTime, evidenceMarks, reelClips }),
+    h("div", { style: styles.body },
+      h(LeftRail, { activeCam, setActiveCam, showPip, setShowPip, currentTime }),
+      h("div", { style: styles.center },
+        h(VideoStage, {
+          currentTime, setCurrentTime, playing, setPlaying,
+          playRate, setPlayRate, activeCam, showPip,
+          redactions, evidenceMarks, markEvidence,
+          controlsVisible, showControlsTemporarily,
+          mapExpanded, setMapExpanded,
+        }),
+        h(DensityTimeline, {
+          currentTime, setCurrentTime,
+          zoom, setZoom,
+          showLayers, setShowLayers,
+          evidenceMarks, setEvidenceMarks,
+          aiEvents: AI_EVENTS,
+          chapters: CHAPTERS,
+          motionDensity, audioDensity,
+        }),
+      ),
+      drawer && h(RightDrawer, {
+        panel, setPanel,
+        aiEvents: AI_EVENTS,
+        currentTime, setCurrentTime,
+        redactions, confirmRedaction,
+        evidenceMarks, addToReel,
+        reelClips, setReelClips,
+        mapExpanded,
+      }),
+    ),
+    h(BottomStatus, { drawer, setDrawer }),
+  );
+}
+
+/* ============================================================
+   TOP BAR
+   ============================================================ */
+
+function TopBar({ currentTime, evidenceMarks, reelClips }) {
+  return h("div", { style: styles.topbar },
+    h("div", { style: styles.topLeft },
+      h("div", { style: styles.logo },
+        h("span", { style: { color: "var(--accent)" } }, "◐"),
+        h("span", null, "HALOS"),
+        h("span", { style: styles.logoSub }, "VAULT"),
+      ),
+      h("div", { style: styles.divider }),
+      h("div", { style: styles.crumbs },
+        h("span", { style: { color: "var(--text-mute)" } }, "Cases"),
+        h("span", { style: { color: "var(--text-mute)" } }, "›"),
+        h("span", { style: { color: "var(--text-mute)" } }, "INC-2026-04421"),
+        h("span", { style: { color: "var(--text-mute)" } }, "›"),
+        h("span", null, "Patrol — Mission St."),
+      ),
+    ),
+    h("div", { style: styles.topRight },
+      h("div", { style: styles.metaPill },
+        h("span", { style: { color: "var(--text-mute)" } }, "Custodian"),
+        h("span", null, "Sgt. Whitlock"),
+      ),
+      h("div", { style: styles.metaPill },
+        h("span", { style: { color: "var(--good)" } }, "● "),
+        h("span", null, "Chain intact"),
+      ),
+      h("button", { style: styles.btnGhost }, "Share"),
+      h("button", { style: styles.btnPrimary }, "Export evidence"),
+    ),
+  );
+}
+
+/* ============================================================
+   LEFT RAIL
+   ============================================================ */
+
+function LeftRail({ activeCam, setActiveCam, showPip, setShowPip, currentTime }) {
+  const pos = positionAt(currentTime);
+  return h("div", { style: styles.leftRail },
+    h("div", { style: styles.railSection },
+      h("div", { style: styles.railHead }, "Cameras on scene"),
+      CAMERAS.map(cam =>
+        h("button", {
+          key: cam.id,
+          onClick: () => setActiveCam(cam.id),
+          style: {
+            ...styles.camCard,
+            borderColor: activeCam === cam.id ? cam.color : "var(--line)",
+            background: activeCam === cam.id ? "var(--bg-3)" : "var(--bg-2)",
+          },
+        },
+          h("div", { style: styles.camThumb },
+            h("div", { style: { ...styles.camDot, background: cam.color } }),
+            h("span", { style: { fontSize: 10, color: "var(--text-mute)", letterSpacing: 0.5 } }, cam.id.toUpperCase()),
+          ),
+          h("div", { style: styles.camInfo },
+            h("div", { style: { fontSize: 12, fontWeight: 600 } }, cam.officer),
+            h("div", { style: { fontSize: 10, color: "var(--text-mute)" } }, `Badge ${cam.badge} · ${cam.role}`),
+          ),
+        )
+      ),
+    ),
+    h("div", { style: styles.railSection },
+      h("div", { style: styles.railHead }, "Display"),
+      h("label", { style: styles.toggle },
+        h("input", { type: "checkbox", checked: showPip, onChange: e => setShowPip(e.target.checked) }),
+        h("span", null, "Picture-in-picture other cameras"),
+      ),
+      h("label", { style: styles.toggle },
+        h("input", { type: "checkbox", defaultChecked: true }),
+        h("span", null, "Show GPS map overlay"),
+      ),
+      h("label", { style: styles.toggle },
+        h("input", { type: "checkbox", defaultChecked: true }),
+        h("span", null, "Show telemetry HUD"),
+      ),
+    ),
+    h("div", { style: styles.railSection },
+      h("div", { style: styles.railHead }, "Incident metadata"),
+      h("div", { style: styles.metaRow }, h("span", null, "Date"), h("span", null, "Mar 14, 2026")),
+      h("div", { style: styles.metaRow }, h("span", null, "Duration"), h("span", null, "47:00")),
+      h("div", { style: styles.metaRow }, h("span", null, "Location"), h("span", null, "Mission & 24th")),
+      h("div", { style: styles.metaRow }, h("span", null, "GPS"), h("span", { style: { fontFamily: "JetBrains Mono", fontSize: 10 } },
+        pos.lat.toFixed(4), ", ", pos.lng.toFixed(4),
+      )),
+      h("div", { style: styles.metaRow }, h("span", null, "Camera"), h("span", null, "Horizon X · 1080p60")),
+      h("div", { style: styles.metaRow }, h("span", null, "Codec"), h("span", null, "HEVC · 8 Mb/s")),
+      h("div", { style: styles.metaRow }, h("span", null, "Hash"), h("span", { style: { fontFamily: "JetBrains Mono", fontSize: 10 } }, "a3f2…91d4")),
+    ),
+  );
+}
+
+/* ============================================================
+   VIDEO STAGE — now with in-player controls (YouTube-style)
+   ============================================================ */
+
+function VideoStage({
+  currentTime, setCurrentTime, playing, setPlaying,
+  playRate, setPlayRate, activeCam, showPip,
+  redactions, evidenceMarks, markEvidence,
+  controlsVisible, showControlsTemporarily,
+  mapExpanded, setMapExpanded,
+}) {
+  const cam = CAMERAS.find(c => c.id === activeCam);
+  const otherCams = CAMERAS.filter(c => c.id !== activeCam);
+
+  const activeRedactions = redactions.filter(r => r.confirmed && currentTime >= r.t && currentTime <= r.end);
+  const allActiveRedactions = redactions.filter(r => currentTime >= r.t && currentTime <= r.end);
+  const inEvidenceMark = evidenceMarks.find(m => currentTime >= m.t && currentTime <= m.end);
+
+  return h("div", {
+    style: styles.stage,
+    onMouseMove: showControlsTemporarily,
+    onMouseLeave: () => playing && controlsVisible && showControlsTemporarily(),
+  },
+    // The "video" — a stylised scene panel
+    h(SceneCanvas, { time: currentTime, cam, activeRedactions }),
+
+    // Click-anywhere-to-play layer
+    h("div", {
+      style: styles.clickLayer,
+      onClick: () => setPlaying(p => !p),
+    }),
+
+    // Center play icon when paused (YouTube-style)
+    !playing && controlsVisible && h("button", {
+      onClick: () => setPlaying(true),
+      style: styles.centerPlay,
+      "aria-label": "Play",
+    }, "▶"),
+
+    // ============ TOP OVERLAY — REC + officer ============
+    h("div", {
+      style: {
+        ...styles.topOverlay,
+        opacity: controlsVisible ? 1 : 0,
+      },
+    },
+      h("div", { style: styles.hudTL },
+        h("div", { style: styles.hudPill },
+          h("span", { style: { color: "var(--danger)" } }, "● "),
+          h("span", null, "REC"),
+        ),
+        h("div", { style: styles.hudPill }, `${cam.officer.toUpperCase()} · BADGE ${cam.badge}`),
+        h("div", { style: styles.hudPill }, "1080p60 · HEVC"),
+      ),
+      h("div", { style: styles.hudTR },
+        h("div", { style: styles.hudPill }, fmtTC(currentTime)),
+        h("div", { style: styles.hudPill },
+          positionAt(currentTime).lat.toFixed(4), "° N · ",
+          Math.abs(positionAt(currentTime).lng).toFixed(4), "° W"
+        ),
+      ),
+    ),
+
+    // ============ REAL MAP — bottom-left HUD ============
+    h(MapOverlay, {
+      currentTime, mapExpanded, setMapExpanded, controlsVisible,
+    }),
+
+    // Bottom-right: in-evidence flag
+    inEvidenceMark && h("div", {
+      style: { ...styles.evidenceBadge, opacity: controlsVisible ? 1 : 0.7 },
+    },
+      h("span", { style: { color: "var(--evidence)" } }, "◈ "),
+      h("span", null, `EVIDENCE · ${inEvidenceMark.label}`),
+    ),
+
+    // Picture-in-picture
+    showPip && h("div", {
+      style: { ...styles.pipStack, opacity: controlsVisible ? 1 : 0.5 },
+    },
+      otherCams.map(c =>
+        h("div", { key: c.id, style: { ...styles.pip, borderColor: c.color } },
+          h(SceneCanvas, { time: currentTime, cam: c, mini: true }),
+          h("div", { style: styles.pipLabel },
+            h("span", { style: { color: c.color } }, "● "),
+            h("span", null, c.officer.split(" ")[1].toUpperCase()),
+            h("span", { style: { color: "var(--text-mute)", marginLeft: "auto", fontSize: 9 } }, fmtTC(currentTime)),
+          ),
+        )
+      ),
+    ),
+
+    // Active redaction notice
+    allActiveRedactions.length > 0 && h("div", {
+      style: { ...styles.redactNotice, opacity: controlsVisible ? 1 : 0 },
+    },
+      h("span", { style: { color: "var(--warn)" } }, "▦ "),
+      `${allActiveRedactions.length} redaction${allActiveRedactions.length > 1 ? "s" : ""} pending: ${allActiveRedactions.map(r => r.label).join(", ")}`,
+    ),
+
+    // Playback rate badge
+    playRate !== 1 && playing && h("div", { style: styles.rateBadge },
+      `${playRate > 0 ? "▶" : "◀"} ${Math.abs(playRate)}×`
+    ),
+
+    // ============ BOTTOM OVERLAY — controls + scrubber ============
+    h("div", {
+      style: {
+        ...styles.bottomOverlay,
+        opacity: controlsVisible ? 1 : 0,
+        pointerEvents: controlsVisible ? "auto" : "none",
+      },
+      onClick: (e) => e.stopPropagation(),
+    },
+      // In-player scrub bar (compact, YouTube-style)
+      h(InPlayerScrubBar, {
+        currentTime, setCurrentTime,
+        aiEvents: AI_EVENTS,
+        evidenceMarks,
+      }),
+
+      // Control row
+      h("div", { style: styles.transportRow },
+        h("button", {
+          onClick: () => setPlaying(p => !p),
+          style: styles.tBtnPlay,
+          title: "Play/Pause (Space)",
+        }, playing ? "❚❚" : "▶"),
+
+        h("button", {
+          onClick: () => setCurrentTime(t => Math.max(0, t - 10)),
+          style: styles.tBtnInline, title: "Back 10s",
+        }, "−10s"),
+
+        h("button", {
+          onClick: () => setCurrentTime(t => Math.min(DURATION, t + 10)),
+          style: styles.tBtnInline, title: "Forward 10s",
+        }, "+10s"),
+
+        h("div", { style: styles.tcDisplay },
+          h("span", { style: { color: "#fff" } }, fmtTC(currentTime)),
+          h("span", { style: { color: "var(--text-mute)" } }, " / ", fmtTC(DURATION)),
+        ),
+
+        playRate !== 1 && h("div", { style: styles.ratePill }, `${playRate}×`),
+
+        h("button", {
+          onClick: markEvidence,
+          style: styles.tMarkInline,
+          title: "Mark as evidence (M)",
+        }, "◈ Mark moment"),
+
+        h("button", {
+          onClick: () => setMapExpanded(m => !m),
+          style: styles.tBtnInline,
+          title: "Toggle map",
+        }, mapExpanded ? "Collapse map" : "Expand map"),
+      ),
+    ),
+  );
+}
+
+/* ============================================================
+   IN-PLAYER SCRUB BAR
+   - Thin, expands on hover
+   - Shows AI event ticks and evidence-mark strips
+   - Hover preview thumbnail with GPS position
+   ============================================================ */
+
+function InPlayerScrubBar({ currentTime, setCurrentTime, aiEvents, evidenceMarks }) {
+  const trackRef = useRef(null);
+  const [hover, setHover] = useState(null);
+  const [dragging, setDragging] = useState(false);
+
+  const updateFromEvent = (e) => {
+    const rect = trackRef.current.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    setCurrentTime(x * DURATION);
+  };
+
+  const onMouseDown = (e) => { setDragging(true); updateFromEvent(e); };
+  const onMouseMove = (e) => {
+    if (dragging) updateFromEvent(e);
+    const rect = trackRef.current.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const t = Math.max(0, Math.min(DURATION, x * DURATION));
+    const nearest = aiEvents.reduce((best, ev) =>
+      Math.abs(ev.t - t) < Math.abs((best?.t ?? Infinity) - t) && Math.abs(ev.t - t) < 10 ? ev : best,
+    null);
+    setHover({ t, x: e.clientX - rect.left, nearest });
+  };
+
+  useEffect(() => {
+    if (!dragging) return;
+    const onUp = () => setDragging(false);
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, [dragging]);
+
+  const progress = (currentTime / DURATION) * 100;
+
+  return h("div", { style: styles.inPlayerScrubWrap },
+    h("div", {
+      ref: trackRef,
+      style: styles.inPlayerScrub,
+      onMouseDown,
+      onMouseMove,
+      onMouseLeave: () => setHover(null),
+    },
+      // Progress fill — HALOS gradient
+      h("div", {
+        style: { ...styles.scrubFill, width: `${progress}%` },
+      }),
+
+      // AI event ticks
+      aiEvents.map(ev =>
+        h("div", {
+          key: ev.t,
+          style: {
+            ...styles.scrubTick,
+            left: `${(ev.t / DURATION) * 100}%`,
+          },
+          title: ev.label,
+        })
+      ),
+
+      // Evidence marks
+      evidenceMarks.map(m =>
+        h("div", {
+          key: m.id,
+          style: {
+            ...styles.scrubEvidence,
+            left: `${(m.t / DURATION) * 100}%`,
+            width: `${Math.max(0.3, ((m.end - m.t) / DURATION) * 100)}%`,
+          },
+        })
+      ),
+
+      // Playhead thumb
+      h("div", {
+        style: { ...styles.scrubThumb, left: `${progress}%` },
+      }),
+
+      // Hover preview — bigger, with GPS
+      hover && h(HoverPreview, { t: hover.t, x: hover.x, nearest: hover.nearest, inPlayer: true }),
+    ),
+  );
+}
+
+/* ============================================================
+   HOVER PREVIEW — used by both scrub bar and density timeline
+   ============================================================ */
+
+function HoverPreview({ t, x, nearest, inPlayer }) {
+  const pos = positionAt(t);
+  return h("div", {
+    style: {
+      ...(inPlayer ? styles.hoverCardInPlayer : styles.hoverCard),
+      left: x,
+    },
+  },
+    h("div", { style: styles.hoverThumb },
+      h(SceneCanvas, { time: t, cam: CAMERAS[0], mini: true }),
+      // Tiny GPS callout in corner of thumb
+      h("div", { style: styles.hoverGps },
+        h("span", { style: { color: "var(--accent)" } }, "◉ "),
+        pos.lat.toFixed(4), ", ", pos.lng.toFixed(4),
+      ),
+    ),
+    h("div", { style: styles.hoverMeta },
+      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+        h("div", { style: { fontFamily: "JetBrains Mono", fontSize: 11, color: "var(--text)" } }, fmtTC(t)),
+        h("div", { style: { fontSize: 10, color: "var(--text-mute)" } }, pos.note),
+      ),
+      nearest && h("div", { style: { fontSize: 11, color: "var(--accent)", marginTop: 4, display: "flex", alignItems: "center", gap: 4 } },
+        h("span", null, nearest.icon),
+        h("span", null, nearest.label),
+      ),
+    ),
+  );
+}
+
+/* ============================================================
+   MAP OVERLAY — Leaflet/OpenStreetMap
+   Shows the patrol route, current officer position (animated),
+   and the incident peak. Can be collapsed (HUD) or expanded (large).
+   ============================================================ */
+
+function MapOverlay({ currentTime, mapExpanded, setMapExpanded, controlsVisible }) {
+  const mapRef = useRef(null);
+  const mapInstance = useRef(null);
+  const officerMarker = useRef(null);
+  const pathPolyline = useRef(null);
+
+  const pos = positionAt(currentTime);
+
+  // Initialise map once
+  useEffect(() => {
+    if (!mapRef.current || mapInstance.current) return;
+    if (typeof L === "undefined") return; // Leaflet not loaded yet
+
+    const map = L.map(mapRef.current, {
+      center: INCIDENT_LATLNG,
+      zoom: 16,
+      zoomControl: false,
+      attributionControl: true,
+    });
+
+    // Dark tiles via filter on standard OSM
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "© OSM",
+      maxZoom: 19,
+    }).addTo(map);
+
+    // Full patrol path (faint)
+    const fullPath = ROUTE.map(p => [p.lat, p.lng]);
+    L.polyline(fullPath, {
+      color: "#3a424f",
+      weight: 3,
+      opacity: 0.5,
+    }).addTo(map);
+
+    // Traversed path (will update with currentTime)
+    pathPolyline.current = L.polyline([], {
+      color: "#ff5b1f",
+      weight: 4,
+      opacity: 0.9,
+    }).addTo(map);
+
+    // Incident marker
+    const incidentIcon = L.divIcon({
+      className: "",
+      html: `<div class="incident-marker">!</div>`,
+      iconSize: [22, 22],
+      iconAnchor: [11, 11],
+    });
+    L.marker(INCIDENT_LATLNG, { icon: incidentIcon })
+      .addTo(map)
+      .bindTooltip("Physical altercation · 18:05", { permanent: false, direction: "top" });
+
+    // Officer marker
+    const officerIcon = L.divIcon({
+      className: "",
+      html: `<div class="officer-marker"></div>`,
+      iconSize: [14, 14],
+      iconAnchor: [7, 7],
+    });
+    officerMarker.current = L.marker([pos.lat, pos.lng], { icon: officerIcon }).addTo(map);
+
+    mapInstance.current = map;
+
+    // Invalidate size after mount in case the container resized
+    setTimeout(() => map.invalidateSize(), 50);
+  }, [mapExpanded]);
+
+  // Update officer position and traversed path on time change
+  useEffect(() => {
+    if (!mapInstance.current || !officerMarker.current) return;
+    officerMarker.current.setLatLng([pos.lat, pos.lng]);
+
+    // Build traversed path up to currentTime
+    const traversed = [];
+    for (const p of ROUTE) {
+      if (p.t <= currentTime) traversed.push([p.lat, p.lng]);
+    }
+    traversed.push([pos.lat, pos.lng]);
+    if (pathPolyline.current) pathPolyline.current.setLatLngs(traversed);
+  }, [currentTime, pos.lat, pos.lng]);
+
+  // Recompute size when expand state changes
+  useEffect(() => {
+    if (!mapInstance.current) return;
+    setTimeout(() => mapInstance.current.invalidateSize(), 200);
+  }, [mapExpanded]);
+
+  return h("div", {
+    style: {
+      ...styles.mapOverlay,
+      ...(mapExpanded ? styles.mapExpanded : styles.mapCollapsed),
+      opacity: controlsVisible ? 1 : 0.4,
+    },
+  },
+    h("div", { style: styles.mapHead },
+      h("div", { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 10, fontFamily: "JetBrains Mono", letterSpacing: 1, color: "var(--text-dim)" } },
+        h("span", { style: { color: "var(--accent)" } }, "◉"),
+        h("span", null, "PATROL ROUTE"),
+        h("span", { style: { color: "var(--text-mute)" } }, "·"),
+        h("span", { style: { color: "var(--text-mute)" } }, pos.note),
+      ),
+      h("button", {
+        onClick: () => setMapExpanded(m => !m),
+        style: styles.mapExpandBtn,
+        title: mapExpanded ? "Collapse" : "Expand",
+      }, mapExpanded ? "⊟" : "⊞"),
+    ),
+    h("div", {
+      ref: mapRef,
+      style: styles.mapInner,
+    }),
+    h("div", { style: styles.mapFoot },
+      h("span", null, "GPS · 4G · ", h("span", { style: { color: "var(--good)" } }, "live"), " · 87% batt"),
+    ),
+  );
+}
+
+/* ============================================================
+   SCENE CANVAS — kept from v1
+   ============================================================ */
+
+function SceneCanvas({ time, cam, mini, activeRedactions }) {
+  const ref = useRef(null);
+
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = rect.height * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const w = rect.width, hh = rect.height;
+
+    const incidentT = 18*60+5;
+    const proximity = 1 - Math.min(1, Math.abs(time - incidentT) / 300);
+    const sky = ctx.createLinearGradient(0, 0, 0, hh);
+    sky.addColorStop(0, `rgb(${30 + 20*(1-proximity)}, ${35 + 25*(1-proximity)}, ${50 + 30*(1-proximity)})`);
+    sky.addColorStop(0.55, `rgb(${20 + 15*(1-proximity)}, ${25 + 18*(1-proximity)}, ${35 + 22*(1-proximity)})`);
+    sky.addColorStop(1, `rgb(15, 18, 24)`);
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, hh);
+
+    ctx.fillStyle = "rgba(20, 22, 28, 0.92)";
+    ctx.fillRect(0, hh * 0.62, w, hh * 0.38);
+
+    ctx.fillStyle = "rgba(10, 12, 16, 0.95)";
+    const buildings = [
+      [0.0, 0.35, 0.18], [0.18, 0.42, 0.12], [0.3, 0.38, 0.2],
+      [0.5, 0.45, 0.15], [0.65, 0.4, 0.18], [0.83, 0.36, 0.17],
+    ];
+    buildings.forEach(([x, height, width]) => {
+      ctx.fillRect(x * w, hh * (0.62 - height * 0.3), width * w, hh * 0.62);
+    });
+
+    ctx.fillStyle = `rgba(255, 184, 77, ${0.4 + proximity * 0.3})`;
+    for (let i = 0; i < 30; i++) {
+      const x = (i * 73 + 17) % w;
+      const y = hh * 0.35 + (i * 19 % (hh * 0.2));
+      if ((i + Math.floor(time / 5)) % 3 !== 0) {
+        ctx.fillRect(x, y, 3, 4);
+      }
+    }
+
+    const bob = Math.sin(time * 1.7) * 4 + Math.sin(time * 3.1) * 2;
+    ctx.fillStyle = `rgba(255, 91, 31, ${0.05 + proximity * 0.15})`;
+    ctx.beginPath();
+    ctx.ellipse(w * 0.5 + bob, hh * 0.72, w * 0.4, hh * 0.15, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (proximity > 0.3) {
+      const sx = w * 0.5 + Math.sin(time * 0.8) * 30 + bob;
+      const sy = hh * 0.58;
+      ctx.fillStyle = `rgba(40, 45, 55, ${0.95 * proximity})`;
+      ctx.fillRect(sx - 18, sy, 36, 80);
+      ctx.beginPath();
+      ctx.arc(sx, sy - 8, 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const vig = ctx.createRadialGradient(w/2, hh/2, hh*0.3, w/2, hh/2, hh*0.85);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, "rgba(0,0,0,0.6)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, hh);
+
+    if (!mini) {
+      const imageData = ctx.getImageData(0, 0, w, hh);
+      const d = imageData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const n = (Math.random() - 0.5) * 12;
+        d[i] = Math.max(0, Math.min(255, d[i] + n));
+        d[i+1] = Math.max(0, Math.min(255, d[i+1] + n));
+        d[i+2] = Math.max(0, Math.min(255, d[i+2] + n));
+      }
+      ctx.putImageData(imageData, 0, 0);
+    }
+
+    if (activeRedactions && activeRedactions.length) {
+      activeRedactions.forEach((r, i) => {
+        const x = w * (0.3 + i * 0.18);
+        const y = hh * (0.45 + (i % 2) * 0.08);
+        const bw = w * 0.12, bh = hh * 0.14;
+        ctx.fillStyle = "rgba(30, 35, 45, 0.95)";
+        ctx.fillRect(x, y, bw, bh);
+        const cells = 6;
+        for (let cx = 0; cx < cells; cx++) {
+          for (let cy = 0; cy < cells; cy++) {
+            const shade = 30 + Math.random() * 60;
+            ctx.fillStyle = `rgb(${shade}, ${shade+5}, ${shade+10})`;
+            ctx.fillRect(x + cx*(bw/cells), y + cy*(bh/cells), bw/cells, bh/cells);
+          }
+        }
+        ctx.strokeStyle = "rgba(255, 200, 87, 0.8)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(x, y, bw, bh);
+        ctx.setLineDash([]);
+        if (!mini) {
+          ctx.fillStyle = "rgba(255, 200, 87, 0.95)";
+          ctx.font = "10px JetBrains Mono";
+          ctx.fillText("REDACTED", x + 4, y + 12);
+        }
+      });
+    }
+  }, [time, cam, mini, activeRedactions]);
+
+  return h("canvas", {
+    ref,
+    style: { width: "100%", height: "100%", display: "block" },
+  });
+}
+
+/* ============================================================
+   DENSITY TIMELINE — v1 hero, now with enhanced hover preview
+   ============================================================ */
+
+function DensityTimeline({
+  currentTime, setCurrentTime,
+  zoom, setZoom,
+  showLayers, setShowLayers,
+  evidenceMarks, setEvidenceMarks,
+  aiEvents, chapters,
+  motionDensity, audioDensity,
+}) {
+  const trackRef = useRef(null);
+  const [hover, setHover] = useState(null);
+
+  const handleScrub = (e) => {
+    const rect = trackRef.current.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    setCurrentTime(Math.max(0, Math.min(DURATION, x * DURATION)));
+  };
+  const handleHover = (e) => {
+    const rect = trackRef.current.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const t = x * DURATION;
+    const nearest = aiEvents.reduce((best, ev) => {
+      const d = Math.abs(ev.t - t);
+      return d < Math.abs((best?.t ?? Infinity) - t) && d < 8 ? ev : best;
+    }, null);
+    setHover({ t, x: e.clientX - rect.left, nearest });
+  };
+
+  return h("div", { style: styles.timelineWrap },
+    h("div", { style: styles.layerBar },
+      h("div", { style: { display: "flex", alignItems: "center", gap: 14 } },
+        h(LayerToggle, {
+          on: showLayers.motion,
+          onClick: () => setShowLayers(s => ({ ...s, motion: !s.motion })),
+          color: "var(--motion)", label: "Motion",
+        }),
+        h(LayerToggle, {
+          on: showLayers.audio,
+          onClick: () => setShowLayers(s => ({ ...s, audio: !s.audio })),
+          color: "var(--audio)", label: "Audio",
+        }),
+        h(LayerToggle, {
+          on: showLayers.ai,
+          onClick: () => setShowLayers(s => ({ ...s, ai: !s.ai })),
+          color: "var(--accent)", label: "AI events",
+        }),
+        h(LayerToggle, {
+          on: showLayers.gps,
+          onClick: () => setShowLayers(s => ({ ...s, gps: !s.gps })),
+          color: "var(--gps)", label: "GPS",
+        }),
+      ),
+      h("div", { style: { marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 } },
+        h("span", { style: { fontSize: 11, color: "var(--text-mute)" } }, "Zoom"),
+        h("input", {
+          type: "range", min: 1, max: 6, step: 0.25, value: zoom,
+          onChange: e => setZoom(parseFloat(e.target.value)),
+          style: { width: 100 },
+        }),
+        h("span", { style: { fontSize: 11, color: "var(--text-mute)", fontFamily: "JetBrains Mono" } }, `${zoom.toFixed(1)}×`),
+      ),
+    ),
+    h("div", {
+      ref: trackRef,
+      style: styles.timelineTrack,
+      onClick: handleScrub,
+      onMouseMove: handleHover,
+      onMouseLeave: () => setHover(null),
+    },
+      h(ChapterStrip, { chapters, current: currentTime }),
+      showLayers.motion && h(DensityRow, { data: motionDensity, color: "var(--motion)", label: "MOTION" }),
+      showLayers.audio  && h(DensityRow, { data: audioDensity,  color: "var(--audio)",  label: "AUDIO" }),
+      showLayers.ai && h("div", { style: styles.aiPinRow },
+        aiEvents.map(ev =>
+          h("button", {
+            key: ev.t,
+            onClick: (e) => { e.stopPropagation(); setCurrentTime(ev.t); },
+            style: { ...styles.aiPin, left: `${(ev.t / DURATION) * 100}%` },
+            title: ev.label,
+          },
+            h("div", { style: styles.aiPinDot }),
+            h("div", { style: styles.aiPinLabel }, ev.icon),
+          )
+        ),
+      ),
+      h("div", { style: styles.markRow },
+        evidenceMarks.map(m =>
+          h("div", {
+            key: m.id,
+            style: {
+              ...styles.evidenceMark,
+              left: `${(m.t / DURATION) * 100}%`,
+              width: `${((m.end - m.t) / DURATION) * 100}%`,
+            },
+            title: m.label,
+          },
+            h("div", { style: styles.evidenceLabel }, "◈ ", m.label),
+          )
+        ),
+      ),
+      h("div", {
+        style: { ...styles.playhead, left: `${(currentTime / DURATION) * 100}%` },
+      },
+        h("div", { style: styles.playheadHandle }),
+      ),
+      hover && h(HoverPreview, { t: hover.t, x: hover.x, nearest: hover.nearest, inPlayer: false }),
+    ),
+    h("div", { style: styles.timeAxis },
+      [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1].map(p =>
+        h("div", { key: p, style: { ...styles.tick, left: `${p * 100}%` } },
+          h("div", { style: styles.tickMark }),
+          h("div", { style: styles.tickLabel }, fmt(p * DURATION)),
+        ),
+      ),
+    ),
+  );
+}
+
+function LayerToggle({ on, onClick, color, label }) {
+  return h("button", {
+    onClick,
+    style: {
+      display: "flex", alignItems: "center", gap: 6,
+      padding: "4px 10px",
+      background: on ? "var(--bg-3)" : "transparent",
+      border: "1px solid",
+      borderColor: on ? "var(--line-2)" : "var(--line)",
+      borderRadius: 4,
+      fontSize: 11,
+      letterSpacing: 0.3,
+      color: on ? "var(--text)" : "var(--text-mute)",
+      transition: "all 0.15s",
+    },
+  },
+    h("div", { style: { width: 8, height: 8, borderRadius: 2, background: on ? color : "var(--line-2)" } }),
+    label,
+  );
+}
+
+function ChapterStrip({ chapters, current }) {
+  return h("div", { style: styles.chapterStrip },
+    chapters.map((ch, i) => {
+      const next = chapters[i+1]?.t ?? DURATION;
+      const isActive = current >= ch.t && current < next;
+      const color = {
+        routine: "var(--text-mute)",
+        contact: "var(--accent-2)",
+        escalation: "var(--warn)",
+        incident: "var(--danger)",
+        resolution: "var(--good)",
+        support: "var(--gps)",
+      }[ch.kind] || "var(--text-mute)";
+      return h("div", {
+        key: ch.t,
+        style: {
+          ...styles.chapter,
+          left: `${(ch.t / DURATION) * 100}%`,
+          width: `${((next - ch.t) / DURATION) * 100}%`,
+          borderLeftColor: color,
+          background: isActive ? "var(--bg-3)" : "var(--bg-2)",
+        },
+      },
+        h("div", { style: { fontSize: 10, color: isActive ? "var(--text)" : "var(--text-mute)", fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", padding: "0 6px" } }, ch.title),
+      );
+    }),
+  );
+}
+
+function DensityRow({ data, color, label }) {
+  const samples = 280;
+  const step = Math.floor(data.length / samples);
+  const sampled = [];
+  for (let i = 0; i < samples; i++) {
+    let max = 0;
+    for (let j = 0; j < step; j++) {
+      max = Math.max(max, data[i*step + j] || 0);
+    }
+    sampled.push(max);
+  }
+  return h("div", { style: styles.densityRow },
+    h("div", { style: styles.densityLabel }, label),
+    h("div", { style: styles.densityCanvas },
+      sampled.map((v, i) =>
+        h("div", {
+          key: i,
+          style: {
+            position: "absolute",
+            bottom: 0,
+            left: `${(i / samples) * 100}%`,
+            width: `${100 / samples}%`,
+            height: `${Math.min(100, v * 100)}%`,
+            background: color,
+            opacity: 0.35 + v * 0.55,
+          },
+        })
+      ),
+    ),
+  );
+}
+
+/* ============================================================
+   RIGHT DRAWER
+   ============================================================ */
+
+function RightDrawer({
+  panel, setPanel,
+  aiEvents, currentTime, setCurrentTime,
+  redactions, confirmRedaction,
+  evidenceMarks, addToReel,
+  reelClips, setReelClips,
+}) {
+  return h("div", { style: styles.drawer },
+    h("div", { style: styles.drawerTabs },
+      ["ai", "redact", "reel", "chain"].map(p => {
+        const labels = { ai: "AI events", redact: "Redaction", reel: "Evidence reel", chain: "Chain of custody" };
+        return h("button", {
+          key: p,
+          onClick: () => setPanel(p),
+          style: {
+            ...styles.drawerTab,
+            color: panel === p ? "var(--text)" : "var(--text-mute)",
+            borderBottomColor: panel === p ? "var(--accent)" : "transparent",
+          },
+        }, labels[p]);
+      }),
+    ),
+    h("div", { style: styles.drawerBody },
+      panel === "ai" && h(AIEventsPanel, { aiEvents, currentTime, setCurrentTime, evidenceMarks, addToReel }),
+      panel === "redact" && h(RedactionPanel, { redactions, confirmRedaction, setCurrentTime }),
+      panel === "reel" && h(ReelPanel, { reelClips, setReelClips, setCurrentTime }),
+      panel === "chain" && h(ChainPanel, null),
+    ),
+  );
+}
+
+function AIEventsPanel({ aiEvents, currentTime, setCurrentTime, evidenceMarks, addToReel }) {
+  return h("div", { style: { padding: 12 } },
+    h("div", { style: styles.panelHead }, "Auto-detected events"),
+    h("div", { style: styles.panelSub }, "Click to jump · Confirm to add to chain of custody"),
+    aiEvents.map(ev => {
+      const isClose = Math.abs(ev.t - currentTime) < 5;
+      return h("div", {
+        key: ev.t,
+        onClick: () => setCurrentTime(ev.t),
+        style: {
+          ...styles.eventCard,
+          borderColor: isClose ? "var(--accent)" : "var(--line)",
+          background: isClose ? "var(--bg-3)" : "var(--bg-2)",
+        },
+      },
+        h("div", { style: { fontSize: 18, lineHeight: 1 } }, ev.icon),
+        h("div", { style: { flex: 1, minWidth: 0 } },
+          h("div", { style: { fontSize: 12, fontWeight: 500 } }, ev.label),
+          h("div", { style: { fontSize: 10, color: "var(--text-mute)", fontFamily: "JetBrains Mono", marginTop: 2 } },
+            fmtTC(ev.t), " · conf ", (ev.confidence * 100).toFixed(0), "%",
+          ),
+        ),
+        h("button", {
+          onClick: (e) => {
+            e.stopPropagation();
+            addToReel({ id: Date.now(), t: ev.t, end: ev.t + 10, label: ev.label });
+          },
+          style: styles.miniBtn,
+          title: "Add to evidence reel",
+        }, "+ reel"),
+      );
+    }),
+  );
+}
+
+function RedactionPanel({ redactions, confirmRedaction, setCurrentTime }) {
+  const pending = redactions.filter(r => !r.confirmed).length;
+  return h("div", { style: { padding: 12 } },
+    h("div", { style: styles.panelHead }, "AI-detected redactions"),
+    h("div", { style: styles.panelSub },
+      `${pending} pending · ${redactions.length - pending} confirmed`,
+    ),
+    h("div", { style: { display: "flex", gap: 6, marginBottom: 12 } },
+      h("button", { style: styles.btnGhostSm }, "Confirm all"),
+      h("button", { style: styles.btnGhostSm }, "Run AI again"),
+    ),
+    redactions.map((r, i) =>
+      h("div", {
+        key: i,
+        style: {
+          ...styles.eventCard,
+          borderColor: r.confirmed ? "var(--good)" : "var(--warn)",
+          background: "var(--bg-2)",
+        },
+      },
+        h("div", { style: { fontSize: 18 } }, r.kind === "face" ? "👤" : r.kind === "plate" ? "🚗" : "📱"),
+        h("div", { style: { flex: 1, minWidth: 0 } },
+          h("div", { style: { fontSize: 12, fontWeight: 500 } }, r.label),
+          h("div", { style: { fontSize: 10, color: "var(--text-mute)", fontFamily: "JetBrains Mono", marginTop: 2 } },
+            fmtTC(r.t), " → ", fmtTC(r.end),
+          ),
+        ),
+        h("button", {
+          onClick: () => setCurrentTime(r.t),
+          style: styles.miniBtn,
+        }, "preview"),
+        h("button", {
+          onClick: () => confirmRedaction(i),
+          style: {
+            ...styles.miniBtn,
+            background: r.confirmed ? "var(--good)" : "var(--bg-3)",
+            color: r.confirmed ? "var(--bg)" : "var(--text)",
+          },
+        }, r.confirmed ? "✓ confirmed" : "confirm"),
+      )
+    ),
+  );
+}
+
+function ReelPanel({ reelClips, setReelClips, setCurrentTime }) {
+  const total = reelClips.reduce((s, c) => s + (c.end - c.t), 0);
+  return h("div", { style: { padding: 12 } },
+    h("div", { style: styles.panelHead }, "Evidence reel"),
+    h("div", { style: styles.panelSub },
+      reelClips.length === 0
+        ? "Add events from the AI panel or press M to mark. Clips here become your exportable case."
+        : `${reelClips.length} clip${reelClips.length === 1 ? "" : "s"} · ${fmt(total)} total · hash will be generated on export`,
+    ),
+    reelClips.length === 0
+      ? h("div", { style: styles.emptyState },
+          h("div", { style: { fontSize: 28, marginBottom: 6 } }, "◈"),
+          h("div", { style: { fontSize: 12, color: "var(--text-mute)" } }, "Empty reel"),
+        )
+      : reelClips.map((c, i) =>
+          h("div", {
+            key: c.clipId || c.id,
+            style: { ...styles.eventCard, borderColor: "var(--evidence)" },
+          },
+            h("div", { style: { fontSize: 11, color: "var(--text-mute)", fontFamily: "JetBrains Mono", width: 24 } }, String(i+1).padStart(2,"0")),
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: { fontSize: 12, fontWeight: 500 } }, c.label),
+              h("div", { style: { fontSize: 10, color: "var(--text-mute)", fontFamily: "JetBrains Mono" } },
+                fmtTC(c.t), " → ", fmtTC(c.end),
+              ),
+            ),
+            h("button", { onClick: () => setCurrentTime(c.t), style: styles.miniBtn }, "play"),
+            h("button", {
+              onClick: () => setReelClips(arr => arr.filter((_, j) => j !== i)),
+              style: { ...styles.miniBtn, color: "var(--danger)" },
+            }, "×"),
+          )
+        ),
+    reelClips.length > 0 && h("button", { style: { ...styles.btnPrimary, marginTop: 12, width: "100%" } }, "Export evidence package →"),
+  );
+}
+
+function ChainPanel() {
+  const events = [
+    { t: "Mar 14 18:42:11", actor: "Officer Reyes", action: "Recording uploaded", hash: "a3f291d4…" },
+    { t: "Mar 14 18:44:02", actor: "System", action: "SHA-256 generated, signed", hash: "a3f291d4…" },
+    { t: "Mar 15 09:11:33", actor: "Sgt. Whitlock", action: "Viewed (00:00 → 47:00)", hash: "—" },
+    { t: "Mar 15 14:22:08", actor: "Det. Park",     action: "Marked 2 evidence segments", hash: "—" },
+    { t: "Mar 15 14:48:21", actor: "Det. Park",     action: "Ran AI redaction (5 candidates)", hash: "—" },
+  ];
+  return h("div", { style: { padding: 12 } },
+    h("div", { style: styles.panelHead }, "Chain of custody"),
+    h("div", { style: styles.panelSub }, "Cryptographically signed audit trail"),
+    events.map((e, i) =>
+      h("div", { key: i, style: styles.chainItem },
+        h("div", { style: styles.chainDot }),
+        h("div", { style: { flex: 1 } },
+          h("div", { style: { fontSize: 11, color: "var(--text-mute)", fontFamily: "JetBrains Mono" } }, e.t),
+          h("div", { style: { fontSize: 12, marginTop: 2 } }, h("strong", null, e.actor), " — ", e.action),
+          e.hash !== "—" && h("div", { style: { fontSize: 10, color: "var(--text-mute)", fontFamily: "JetBrains Mono", marginTop: 2 } }, "hash ", e.hash),
+        ),
+      )
+    ),
+  );
+}
+
+/* ============================================================
+   BOTTOM STATUS
+   ============================================================ */
+
+function BottomStatus({ drawer, setDrawer }) {
+  return h("div", { style: styles.statusBar },
+    h("div", { style: { display: "flex", gap: 18, alignItems: "center" } },
+      h("span", null, h("strong", { style: { color: "var(--good)" } }, "●"), " 60fps · 0.4ms scrub"),
+      h("span", { style: { color: "var(--text-mute)" } }, "│"),
+      h("span", null, "Prefetch: ", h("strong", null, "±30s @ keyframe")),
+      h("span", { style: { color: "var(--text-mute)" } }, "│"),
+      h("span", null, "Decoder: ", h("strong", null, "HEVC hardware")),
+      h("span", { style: { color: "var(--text-mute)" } }, "│"),
+      h("span", null, "Network: ", h("strong", { style: { color: "var(--good)" } }, "ideal")),
+    ),
+    h("div", { style: { marginLeft: "auto", display: "flex", gap: 18, alignItems: "center", color: "var(--text-mute)" } },
+      h(Kbd, null, "Space"), h("span", null, "play"),
+      h(Kbd, null, "J/K/L"), h("span", null, "shuttle"),
+      h(Kbd, null, "←/→"), h("span", null, "frame"),
+      h(Kbd, null, "⇧←/→"), h("span", null, "10s"),
+      h(Kbd, null, "M"), h("span", null, "mark"),
+      h(Kbd, null, "1/2/3"), h("span", null, "cam"),
+      h("button", { onClick: () => setDrawer(d => !d), style: { ...styles.btnGhostSm, marginLeft: 12 } }, drawer ? "Hide panel ›" : "‹ Show panel"),
+    ),
+  );
+}
+
+function Kbd({ children }) {
+  return h("span", { style: { fontFamily: "JetBrains Mono", fontSize: 10, background: "var(--bg-3)", padding: "2px 5px", borderRadius: 3, border: "1px solid var(--line)", color: "var(--text)" } }, children);
+}
+
+/* ============================================================
+   STYLES
+   ============================================================ */
+
+const styles = {
+  shell: { display: "flex", flexDirection: "column", height: "100vh", background: "var(--bg)" },
+  topbar: {
+    display: "flex", alignItems: "center", justifyContent: "space-between",
+    padding: "10px 16px",
+    borderBottom: "1px solid var(--line)",
+    background: "linear-gradient(180deg, var(--bg-1) 0%, var(--bg) 100%)",
+  },
+  topLeft: { display: "flex", alignItems: "center", gap: 14 },
+  topRight: { display: "flex", alignItems: "center", gap: 10 },
+  logo: { display: "flex", alignItems: "center", gap: 6, fontWeight: 700, letterSpacing: 1.5, fontSize: 14 },
+  logoSub: { fontSize: 9, color: "var(--text-mute)", marginLeft: 4, letterSpacing: 2, padding: "2px 5px", border: "1px solid var(--line-2)", borderRadius: 3 },
+  divider: { width: 1, height: 18, background: "var(--line)" },
+  crumbs: { display: "flex", gap: 8, fontSize: 12, alignItems: "center" },
+  metaPill: { display: "flex", gap: 6, fontSize: 11, padding: "5px 10px", background: "var(--bg-2)", border: "1px solid var(--line)", borderRadius: 4 },
+
+  body: { display: "flex", flex: 1, minHeight: 0 },
+
+  leftRail: {
+    width: 240, borderRight: "1px solid var(--line)",
+    background: "var(--bg-1)", padding: 12, overflow: "auto",
+    display: "flex", flexDirection: "column", gap: 16,
+    flexShrink: 0,
+  },
+  railSection: { display: "flex", flexDirection: "column", gap: 8 },
+  railHead: { fontSize: 10, letterSpacing: 1.5, color: "var(--text-mute)", textTransform: "uppercase", fontWeight: 600 },
+  camCard: {
+    display: "flex", gap: 10, padding: 8,
+    border: "1px solid var(--line)", borderRadius: 6,
+    textAlign: "left", transition: "all 0.15s",
+  },
+  camThumb: {
+    width: 46, height: 32,
+    background: "var(--bg-3)", borderRadius: 3,
+    display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+    gap: 3,
+  },
+  camDot: { width: 6, height: 6, borderRadius: "50%" },
+  camInfo: { flex: 1, minWidth: 0, display: "flex", flexDirection: "column", justifyContent: "center" },
+  toggle: { display: "flex", gap: 8, alignItems: "center", fontSize: 12, color: "var(--text-dim)", cursor: "pointer" },
+  metaRow: { display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--text-dim)" },
+
+  center: { flex: 1, display: "flex", flexDirection: "column", minWidth: 0, background: "var(--bg)" },
+  stage: {
+    flex: 1, position: "relative", background: "#000",
+    margin: 12, marginBottom: 0,
+    borderRadius: 6, overflow: "hidden",
+    border: "1px solid var(--line)",
+    minHeight: 340,
+  },
+  clickLayer: { position: "absolute", inset: 0, zIndex: 1, cursor: "pointer" },
+  centerPlay: {
+    position: "absolute", top: "50%", left: "50%",
+    transform: "translate(-50%, -50%)",
+    width: 72, height: 72,
+    borderRadius: "50%",
+    background: "linear-gradient(135deg, #ff5b1f 0%, #ffb84d 100%)",
+    color: "#fff", fontSize: 22,
+    display: "flex", alignItems: "center", justifyContent: "center",
+    boxShadow: "0 0 32px rgba(255,91,31,0.4)",
+    zIndex: 5,
+    transition: "transform 0.15s",
+  },
+
+  topOverlay: {
+    position: "absolute", top: 0, left: 0, right: 0,
+    padding: 12, paddingBottom: 36,
+    background: "linear-gradient(180deg, rgba(0,0,0,0.7) 0%, transparent 100%)",
+    zIndex: 4,
+    pointerEvents: "none",
+    transition: "opacity 0.25s",
+    display: "flex", justifyContent: "space-between", alignItems: "flex-start",
+  },
+  hudTL: { display: "flex", flexDirection: "column", gap: 5 },
+  hudTR: { display: "flex", flexDirection: "column", gap: 5, alignItems: "flex-end" },
+  hudPill: {
+    fontFamily: "JetBrains Mono", fontSize: 10, letterSpacing: 0.5,
+    padding: "3px 8px", background: "rgba(10,11,13,0.7)",
+    border: "1px solid rgba(50,58,70,0.6)",
+    borderRadius: 3,
+    backdropFilter: "blur(4px)",
+  },
+
+  // Map overlay
+  mapOverlay: {
+    position: "absolute",
+    background: "rgba(10,11,13,0.92)",
+    border: "1px solid var(--line-2)",
+    borderRadius: 6,
+    overflow: "hidden",
+    backdropFilter: "blur(6px)",
+    zIndex: 4,
+    transition: "all 0.3s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.25s",
+    display: "flex", flexDirection: "column",
+  },
+  mapCollapsed: { bottom: 76, left: 12, width: 220, height: 180 },
+  mapExpanded:  { bottom: 76, left: 12, width: 440, height: 320 },
+  mapHead: {
+    display: "flex", alignItems: "center", justifyContent: "space-between",
+    padding: "5px 8px",
+    borderBottom: "1px solid var(--line)",
+    background: "rgba(0,0,0,0.4)",
+    flexShrink: 0,
+  },
+  mapExpandBtn: {
+    fontSize: 14, color: "var(--text-dim)",
+    padding: "0 4px",
+  },
+  mapInner: { flex: 1, minHeight: 0 },
+  mapFoot: {
+    padding: "4px 8px",
+    fontSize: 10,
+    color: "var(--text-mute)",
+    borderTop: "1px solid var(--line)",
+    background: "rgba(0,0,0,0.4)",
+    fontFamily: "JetBrains Mono",
+  },
+
+  evidenceBadge: {
+    position: "absolute", bottom: 76, right: 12,
+    padding: "6px 12px",
+    background: "rgba(92, 200, 255, 0.1)", border: "1px solid var(--evidence)",
+    color: "var(--evidence)",
+    fontFamily: "JetBrains Mono", fontSize: 11, letterSpacing: 0.5,
+    borderRadius: 4, zIndex: 4,
+    backdropFilter: "blur(4px)",
+    transition: "opacity 0.25s",
+  },
+  pipStack: {
+    position: "absolute", top: 60, right: 12,
+    display: "flex", flexDirection: "column", gap: 6,
+    zIndex: 4,
+    transition: "opacity 0.25s",
+  },
+  pip: {
+    width: 140, height: 80, borderRadius: 4, overflow: "hidden",
+    border: "1.5px solid", position: "relative",
+    background: "#000",
+  },
+  pipLabel: {
+    position: "absolute", bottom: 0, left: 0, right: 0,
+    padding: "3px 6px", fontSize: 10, fontFamily: "JetBrains Mono",
+    background: "rgba(0,0,0,0.7)",
+    display: "flex", alignItems: "center", gap: 4,
+  },
+  redactNotice: {
+    position: "absolute", top: 12, left: "50%", transform: "translateX(-50%)",
+    padding: "6px 12px",
+    background: "rgba(255, 200, 87, 0.1)", border: "1px solid var(--warn)",
+    color: "var(--warn)",
+    fontSize: 11, fontFamily: "JetBrains Mono",
+    borderRadius: 4, zIndex: 4,
+    backdropFilter: "blur(4px)",
+    transition: "opacity 0.25s",
+  },
+  rateBadge: {
+    position: "absolute", bottom: 86, left: "50%", transform: "translateX(-50%)",
+    padding: "4px 12px",
+    background: "rgba(255, 91, 31, 0.15)", color: "var(--accent)",
+    border: "1px solid var(--accent)",
+    fontFamily: "JetBrains Mono", fontSize: 14, fontWeight: 600,
+    borderRadius: 4,
+    zIndex: 4,
+  },
+
+  // In-player bottom overlay (controls + scrub bar)
+  bottomOverlay: {
+    position: "absolute", bottom: 0, left: 0, right: 0,
+    background: "linear-gradient(0deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.5) 60%, transparent 100%)",
+    zIndex: 5,
+    transition: "opacity 0.25s",
+    paddingTop: 28,
+  },
+  inPlayerScrubWrap: { padding: "0 16px 4px" },
+  inPlayerScrub: {
+    position: "relative",
+    height: 6,
+    background: "rgba(255,255,255,0.18)",
+    borderRadius: 3,
+    cursor: "pointer",
+    overflow: "visible",
+    transition: "height 0.12s",
+  },
+  scrubFill: {
+    position: "absolute", inset: 0,
+    background: "linear-gradient(90deg, #ff5b1f, #ffb84d)",
+    borderRadius: 3,
+    pointerEvents: "none",
+  },
+  scrubTick: {
+    position: "absolute", top: "50%", transform: "translate(-50%, -50%)",
+    width: 2, height: 10,
+    background: "rgba(255,255,255,0.85)",
+    pointerEvents: "none",
+    borderRadius: 1,
+  },
+  scrubEvidence: {
+    position: "absolute", top: "50%", transform: "translateY(-50%)",
+    height: 6,
+    background: "var(--evidence)",
+    borderRadius: 2,
+    pointerEvents: "none",
+    boxShadow: "0 0 6px rgba(92,200,255,0.5)",
+  },
+  scrubThumb: {
+    position: "absolute", top: "50%", transform: "translate(-50%, -50%)",
+    width: 14, height: 14,
+    background: "var(--accent)",
+    borderRadius: "50%",
+    boxShadow: "0 0 0 2px rgba(10,11,13,0.7), 0 0 12px rgba(255,91,31,0.6)",
+    pointerEvents: "none",
+  },
+
+  transportRow: {
+    display: "flex", alignItems: "center", gap: 10,
+    padding: "10px 16px 14px",
+  },
+  tBtnPlay: {
+    width: 38, height: 38,
+    display: "flex", alignItems: "center", justifyContent: "center",
+    fontSize: 14, color: "#fff",
+    background: "rgba(255,255,255,0.08)",
+    borderRadius: 4,
+    transition: "background 0.12s",
+  },
+  tBtnInline: {
+    padding: "6px 10px",
+    fontSize: 11, color: "var(--text-dim)",
+    fontFamily: "JetBrains Mono",
+    border: "1px solid rgba(255,255,255,0.15)",
+    borderRadius: 4,
+    transition: "all 0.12s",
+  },
+  tcDisplay: {
+    fontFamily: "JetBrains Mono", fontSize: 12,
+    padding: "4px 10px",
+    background: "rgba(0,0,0,0.4)",
+    border: "1px solid rgba(255,255,255,0.1)",
+    borderRadius: 4,
+  },
+  ratePill: { fontFamily: "JetBrains Mono", fontSize: 11, padding: "3px 8px", background: "var(--accent)", color: "var(--bg)", borderRadius: 3, fontWeight: 600 },
+  tMarkInline: {
+    marginLeft: "auto",
+    padding: "6px 14px",
+    color: "var(--evidence)",
+    border: "1px solid var(--evidence)",
+    fontSize: 11, fontWeight: 600, letterSpacing: 0.3,
+    borderRadius: 4,
+    transition: "all 0.12s",
+    background: "rgba(92,200,255,0.08)",
+  },
+
+  // Hover previews
+  hoverCardInPlayer: {
+    position: "absolute", bottom: 24, transform: "translateX(-50%)",
+    background: "var(--bg-2)", border: "1px solid var(--line-2)",
+    borderRadius: 5, overflow: "hidden",
+    pointerEvents: "none",
+    zIndex: 20,
+    boxShadow: "0 12px 32px rgba(0,0,0,0.6)",
+    animation: "hoverFade 0.15s ease-out",
+  },
+  hoverCard: {
+    position: "absolute", top: -118, transform: "translateX(-50%)",
+    background: "var(--bg-2)", border: "1px solid var(--line-2)",
+    borderRadius: 5, overflow: "hidden",
+    pointerEvents: "none",
+    zIndex: 20,
+    boxShadow: "0 12px 32px rgba(0,0,0,0.6)",
+    marginLeft: 56,
+    animation: "hoverFade 0.15s ease-out",
+  },
+  hoverThumb: { width: 200, height: 112, background: "#000", position: "relative" },
+  hoverGps: {
+    position: "absolute", bottom: 4, left: 4,
+    padding: "2px 6px",
+    fontFamily: "JetBrains Mono", fontSize: 9,
+    background: "rgba(10,11,13,0.85)",
+    border: "1px solid rgba(50,58,70,0.6)",
+    borderRadius: 2,
+    color: "var(--text)",
+  },
+  hoverMeta: { padding: "6px 10px", background: "var(--bg-2)" },
+
+  // Density timeline (v1)
+  timelineWrap: {
+    margin: "12px 12px 12px 12px",
+    background: "var(--bg-1)",
+    border: "1px solid var(--line)",
+    borderRadius: 6,
+    overflow: "hidden",
+  },
+  layerBar: {
+    display: "flex", alignItems: "center", padding: "8px 12px",
+    borderBottom: "1px solid var(--line)",
+    background: "var(--bg-1)",
+  },
+  timelineTrack: { position: "relative", padding: "0 0 8px 0", cursor: "crosshair" },
+  chapterStrip: { position: "relative", height: 18, borderBottom: "1px solid var(--line)" },
+  chapter: {
+    position: "absolute", top: 0, height: "100%",
+    borderLeft: "3px solid", display: "flex", alignItems: "center",
+    fontSize: 10, transition: "background 0.15s",
+  },
+  densityRow: { position: "relative", display: "flex", height: 28, borderBottom: "1px solid var(--line)" },
+  densityLabel: {
+    width: 56, padding: "0 8px", display: "flex", alignItems: "center",
+    fontSize: 9, letterSpacing: 1.2, color: "var(--text-mute)", fontFamily: "JetBrains Mono",
+    background: "var(--bg-1)", borderRight: "1px solid var(--line)",
+  },
+  densityCanvas: { flex: 1, position: "relative", background: "var(--bg)" },
+  aiPinRow: { position: "relative", height: 22, marginLeft: 56, borderBottom: "1px solid var(--line)" },
+  aiPin: {
+    position: "absolute", top: 0, transform: "translateX(-50%)",
+    display: "flex", flexDirection: "column", alignItems: "center", height: 22,
+  },
+  aiPinDot: { width: 2, height: 22, background: "var(--accent)" },
+  aiPinLabel: {
+    position: "absolute", top: 2, fontSize: 11,
+    background: "var(--bg-2)", padding: "0 2px", border: "1px solid var(--line)", borderRadius: 2,
+  },
+  markRow: { position: "relative", height: 22, marginLeft: 56 },
+  evidenceMark: {
+    position: "absolute", top: 4, height: 14,
+    background: "rgba(92, 200, 255, 0.15)",
+    border: "1px solid var(--evidence)",
+    borderRadius: 2,
+    display: "flex", alignItems: "center",
+  },
+  evidenceLabel: {
+    fontSize: 10, color: "var(--evidence)", padding: "0 4px",
+    fontFamily: "JetBrains Mono",
+    whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
+  },
+  playhead: {
+    position: "absolute", top: 0, bottom: 0,
+    width: 2, background: "var(--accent)",
+    pointerEvents: "none",
+    boxShadow: "0 0 8px rgba(255, 91, 31, 0.6)",
+    marginLeft: 56,
+    transformOrigin: "top",
+  },
+  playheadHandle: {
+    position: "absolute", top: -4, left: -5, width: 12, height: 12,
+    background: "var(--accent)", borderRadius: "50%",
+    boxShadow: "0 0 0 2px var(--bg)",
+  },
+
+  timeAxis: { position: "relative", height: 16, marginLeft: 56, marginRight: 8, marginTop: 2 },
+  tick: { position: "absolute", top: 0, transform: "translateX(-50%)", display: "flex", flexDirection: "column", alignItems: "center" },
+  tickMark: { width: 1, height: 4, background: "var(--line-2)" },
+  tickLabel: { fontSize: 9, color: "var(--text-mute)", fontFamily: "JetBrains Mono", marginTop: 2 },
+
+  drawer: {
+    width: 340, borderLeft: "1px solid var(--line)",
+    background: "var(--bg-1)", display: "flex", flexDirection: "column",
+    flexShrink: 0,
+  },
+  drawerTabs: { display: "flex", borderBottom: "1px solid var(--line)" },
+  drawerTab: {
+    flex: 1, padding: "12px 8px",
+    fontSize: 11, letterSpacing: 0.3,
+    borderBottom: "2px solid transparent",
+    transition: "all 0.15s",
+  },
+  drawerBody: { flex: 1, overflow: "auto" },
+  panelHead: { fontSize: 13, fontWeight: 600, marginBottom: 4 },
+  panelSub: { fontSize: 11, color: "var(--text-mute)", marginBottom: 12 },
+  eventCard: {
+    display: "flex", gap: 10, alignItems: "center",
+    padding: "8px 10px",
+    border: "1px solid var(--line)", borderRadius: 4,
+    marginBottom: 6, cursor: "pointer",
+    transition: "all 0.12s",
+  },
+  miniBtn: {
+    fontSize: 10, padding: "3px 8px",
+    background: "var(--bg-3)", border: "1px solid var(--line-2)",
+    borderRadius: 3, color: "var(--text-dim)",
+    fontFamily: "JetBrains Mono",
+  },
+  emptyState: {
+    padding: "40px 12px", textAlign: "center",
+    border: "1px dashed var(--line-2)", borderRadius: 6,
+    color: "var(--text-mute)",
+  },
+  chainItem: { display: "flex", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--line)" },
+  chainDot: { width: 8, height: 8, borderRadius: "50%", background: "var(--good)", marginTop: 6, flexShrink: 0 },
+
+  statusBar: {
+    display: "flex", alignItems: "center",
+    padding: "6px 16px",
+    background: "var(--bg-1)", borderTop: "1px solid var(--line)",
+    fontSize: 10, fontFamily: "JetBrains Mono",
+    color: "var(--text-dim)",
+    gap: 6,
+  },
+
+  btnGhost: {
+    padding: "7px 14px", border: "1px solid var(--line-2)",
+    background: "var(--bg-2)", borderRadius: 4, fontSize: 12,
+  },
+  btnGhostSm: {
+    padding: "5px 10px", border: "1px solid var(--line-2)",
+    background: "var(--bg-2)", borderRadius: 4, fontSize: 11,
+    color: "var(--text-dim)",
+  },
+  btnPrimary: {
+    padding: "7px 14px",
+    background: "var(--accent)", color: "var(--bg)",
+    borderRadius: 4, fontSize: 12, fontWeight: 600,
+  },
+};
+
+createRoot(document.getElementById("root")).render(h(App));
+</script>
+</body>
+</html>
